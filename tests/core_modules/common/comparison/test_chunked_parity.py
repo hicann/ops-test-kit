@@ -144,7 +144,7 @@ def _ref_cross(t, g, b, sv, limits):
     large = finite & (np.abs(g) >= sv["small_value"])
     small = finite & (np.abs(g) < sv["small_value"])
 
-    special_ok = True
+    special_passed = True
     if special.any():
         t_nan, g_nan, b_nan = np.isnan(t), np.isnan(g), np.isnan(b)
         t_pinf, g_pinf, b_pinf = np.isposinf(t), np.isposinf(g), np.isposinf(b)
@@ -152,7 +152,7 @@ def _ref_cross(t, g, b, sv, limits):
         t_fin, g_fin, b_fin = np.isfinite(t), np.isfinite(g), np.isfinite(b)
         tb = (t_nan & b_nan) | (t_pinf & b_pinf) | (t_ninf & b_ninf) | (t_fin & b_fin & (t == b))
         tg = (t_nan & g_nan) | (t_pinf & g_pinf) | (t_ninf & g_ninf) | (t_fin & g_fin & (t == g))
-        special_ok = not (special & ~(tb | tg)).any()
+        special_passed = not (special & ~(tb | tg)).any()
 
     ratio_ok, mare, mere, rmse = True, None, None, None
     if large.any():
@@ -172,11 +172,11 @@ def _ref_cross(t, g, b, sv, limits):
     err_3 = int(np.sum(small & (np.abs(b - g) > sv["small_value_atol"])))
     small_ok = err_t / max(err_3, 1) <= 2.0
     return {
-        "passed": ratio_ok and special_ok and small_ok,
+        "passed": ratio_ok and special_passed and small_ok,
         "mare": mare,
         "mere": mere,
         "rmse": rmse,
-        "special_ok": special_ok,
+        "special_passed": special_passed,
         "err_target": err_t,
         "err_third": err_3,
         "diff": _top_diff(t, g, large) + _top_diff(t, g, small),

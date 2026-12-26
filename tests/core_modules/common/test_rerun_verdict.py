@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 
 from ttk.core_modules.common.comparison.cross_check import CrossCheckComparison
+from ttk.core_modules.common.comparison.registry import FAIL_REASONS
 from ttk.core_modules.common.instance import InstanceBase
 
 
@@ -156,11 +157,14 @@ def test_verdict_fail_gates_exit_code(storage, tmp_path):
 
 
 @pytest.mark.parametrize("include_normal_values", [True, False])
-def test_repeated_nan_inf_mismatch_keeps_summary_failed(storage, tmp_path, include_normal_values):
+@pytest.mark.parametrize(("benchmark", "reason"), [(0.0, "nan_inf_mismatch"), (1.0, "nan_inf_ambiguous")])
+def test_repeated_nan_inf_mismatch_keeps_summary_failed(storage, tmp_path, include_normal_values, benchmark, reason):
     inst, written = _stat_inst(storage, 3, tmp_path)
     reference = np.array([1.0, 0.0] if include_normal_values else [0.0], dtype=np.float32)
     output = reference.copy()
     output[-1] = np.nan
+    third = reference.copy()
+    third[-1] = benchmark
     comparison = CrossCheckComparison(
         output,
         reference,
@@ -174,11 +178,14 @@ def test_repeated_nan_inf_mismatch_keeps_summary_failed(storage, tmp_path, inclu
             "small_value": 2**-14,
             "small_value_atol": 2**-30,
         },
-        third_party=reference,
+        third_party=third,
     )
     _, _, passed, metrics = comparison.compare()
     assert not passed
-    assert metrics["reason"] == "NaN/Inf mismatch"
+    if reason == "nan_inf_mismatch":
+        assert metrics["reason"].startswith(f"{FAIL_REASONS[reason]}: at some NaN/Inf positions")
+    else:
+        assert metrics["reason"] == FAIL_REASONS[reason]
     assert metrics["result"]["mare"] == (1.0 if include_normal_values else None)
     for round_idx in range(3):
         name = f"A__rc{round_idx}"
@@ -189,8 +196,10 @@ def test_repeated_nan_inf_mismatch_keeps_summary_failed(storage, tmp_path, inclu
     assert summary is not None
     row = dict(zip(*summary))
     assert row["precision_status"] == "FAIL"
-    assert "NaN/Inf mismatch" in row["reason"]
-    assert "dyn/out0" in row["reason"]
+    expected_reason = metrics["reason"] if reason == "nan_inf_mismatch" else FAIL_REASONS[reason]
+    if reason == "nan_inf_mismatch":
+        expected_reason = expected_reason.split("; ", 1)[0]
+    assert row["reason"] == f"{expected_reason}: dyn/out0"
     assert inst.fail_count == 1
 
 
@@ -346,6 +355,9 @@ def test_recheck_suggest_skips_non_cross_check_and_unavailable(storage, tmp_path
         _row("tp_unavail", status="FAIL"),
         {"dyn": {0: {"standard": "cross_check", "reason": "third_party unavailable", "result": {}}}},
     )
+    metrics = _cross_check_metrics()
+    metrics["dyn"][0]["reason"] = FAIL_REASONS["nan_inf_ambiguous"]
+    inst._dispatch_result_row(_task("review"), _row("review"), metrics)
     inst._dispatch_result_row(_task("A__rc0"), _row("A__rc0", status="FAIL"), _cross_check_metrics(mare=9.9))
     assert inst._recheck_suggest == {}
     with caplog.at_level("WARNING"):

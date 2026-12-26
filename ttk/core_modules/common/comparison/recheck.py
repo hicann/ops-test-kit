@@ -12,7 +12,7 @@
 --rerun 多轮逐轮采集三方交叉校验（cross_check）的 mare/mere/rmse 三比值作为
 样本；对每路样本做 Bootstrap 有放回重采样（1000 次）取中位数；95% 置信区间
 取中位数集合的第 25 小 / 第 976 小（顺序统计量）。判定：任一比值 CI 下限
- > 1.0 → FAIL（NPU 系统性精度劣于三方）。单轮已确认的 NaN/Inf 不匹配保留为 FAIL；
+ > 1.0 → FAIL（NPU 系统性精度劣于三方）。NaN/Inf 不匹配及三方互异不参与比值统计，均不可销账；
 存在执行失败轮（崩溃/生成异常）时样本不全、不销账，判 FAIL。
 
 纯 numpy、无 IO / 设备依赖，供 common/instance 统计复检聚合与单测共用。
@@ -21,7 +21,7 @@
 import hashlib
 import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy
 
@@ -33,6 +33,7 @@ __all__ = [
     "CI_UPPER_ORDER",
     "RATIO_KEYS",
     "iter_output_metrics",
+    "nan_inf_reasons",
     "RATIO_THRESHOLD",
     "RecheckCollector",
     "RecheckVerdict",
@@ -125,6 +126,20 @@ def iter_output_metrics(precision_metrics):
                     yield str(key), out_idx, metrics
 
 
+def nan_inf_reasons(metrics) -> List[str]:
+    """复检和候选筛选共用：三方互异可能与其他失败同时出现。"""
+    reason = metrics.get("reason")
+    reasons = []
+    hard_reason = FAIL_REASONS["nan_inf_mismatch"]
+    ambiguous_reason = FAIL_REASONS["nan_inf_ambiguous"]
+    if isinstance(reason, str) and (reason == hard_reason or reason.startswith(f"{hard_reason}:")):
+        # 混合 reason 以分号追加复核说明，复检摘要保留前半段详细主因。
+        reasons.append(reason.split("; ", 1)[0])
+    if metrics.get("nan_inf_ambiguous") or reason == ambiguous_reason:
+        reasons.append(ambiguous_reason)
+    return reasons
+
+
 class RecheckCollector:
     """N 轮复检的样本采集与判定。
 
@@ -135,7 +150,7 @@ class RecheckCollector:
 
     def __init__(self):
         self._samples: Dict[Tuple[str, int, str], List[float]] = {}
-        self._nan_inf_mismatches = set()
+        self._nan_inf_failures: Dict[str, Set[Tuple[str, int]]] = {}
         self.total_rounds = 0
         self.valid_rounds = 0
         self.failed_rounds = 0
@@ -147,9 +162,8 @@ class RecheckCollector:
         for mode, out_idx, metrics in iter_output_metrics(precision_metrics):
             if metrics["standard"] != "cross_check":
                 continue
-            # 特殊值位不参与比值统计，保留三方校验已确认的不匹配。
-            if metrics.get("reason") == FAIL_REASONS["nan_inf_mismatch"]:
-                self._nan_inf_mismatches.add((mode, int(out_idx)))
+            for reason in nan_inf_reasons(metrics):
+                self._nan_inf_failures.setdefault(reason, set()).add((mode, int(out_idx)))
             _collect_ratio_samples(samples, mode, out_idx, metrics)
         if not samples:
             self.failed_rounds += 1
@@ -168,7 +182,7 @@ class RecheckCollector:
         self.fail_markers[marker] = self.fail_markers.get(marker, 0) + 1
 
     def finish(self, base_seed, testcase_name: str) -> "RecheckVerdict":
-        if not self._samples and not self._nan_inf_mismatches:
+        if not self._samples and not self._nan_inf_failures:
             return RecheckVerdict(
                 "SKIP",
                 reason="no cross_check ratio samples collected (standard is not cross_check / third-party unavailable)",
@@ -178,7 +192,7 @@ class RecheckCollector:
                 fail_markers=dict(self.fail_markers),
                 detail={},
             )
-        status = "PASS"
+        failed_paths = []
         detail: Dict[Tuple[str, int, str], dict] = {}
         for key in sorted(self._samples):
             samples = self._samples[key]
@@ -192,7 +206,7 @@ class RecheckCollector:
             )
             verdict = "FAIL" if ci_lower > RATIO_THRESHOLD else "PASS"
             if verdict == "FAIL":
-                status = "FAIL"
+                failed_paths.append(f"{_path_label(mode, out_idx)}/{ratio}={ci_lower:.4g}")
             detail[key] = {
                 "median": median,
                 "ci_lower": ci_lower,
@@ -200,30 +214,22 @@ class RecheckCollector:
                 "n": len(samples),
                 "verdict": verdict,
             }
-        reason = None
-        if status == "FAIL":
-            failed_paths = [
-                f"{_path_label(mode, out_idx)}/{ratio}={entry['ci_lower']:.4g}"
-                for (mode, out_idx, ratio), entry in sorted(detail.items())
-                if entry["verdict"] == "FAIL"
-            ]
-            reason = "systematic precision degradation (bootstrap ci_lower>1.0): " + ", ".join(failed_paths)
-        if self._nan_inf_mismatches:
-            status = "FAIL"
-            paths = ", ".join(_path_label(mode, out_idx) for mode, out_idx in sorted(self._nan_inf_mismatches))
-            mismatch_reason = f"{FAIL_REASONS['nan_inf_mismatch']}: {paths}"
-            reason = f"{mismatch_reason}. {reason}" if reason else mismatch_reason
+        reasons = []
+        for reason, outputs in sorted(self._nan_inf_failures.items()):
+            paths = ", ".join(_path_label(mode, out_idx) for mode, out_idx in sorted(outputs))
+            reasons.append(f"{reason}: {paths}")
+        if failed_paths:
+            reasons.append("systematic precision degradation (bootstrap ci_lower>1.0): " + ", ".join(failed_paths))
         # 执行失败轮（崩溃/生成异常）不是精度噪声：样本不全的复检不可销账。
         # 注意与"无比值样本轮"（NO_RATIO_SAMPLES，比对正常但非 cross_check 结构）
         # 区分——后者不阻断销账。
         blocking = {k: v for k, v in self.fail_markers.items() if k != "NO_RATIO_SAMPLES"}
-        if status == "PASS" and blocking:
-            status = "FAIL"
+        if not reasons and blocking:
             markers = ", ".join(f"{k}x{v}" for k, v in sorted(blocking.items()))
-            reason = f"recheck inconclusive: execution-failed round(s) present ({markers}); clearing not allowed"
+            reasons.append(f"recheck inconclusive: execution-failed round(s) present ({markers}); clearing not allowed")
         return RecheckVerdict(
-            status,
-            reason=reason,
+            "FAIL" if reasons else "PASS",
+            reason=". ".join(reasons) or None,
             total_rounds=self.total_rounds,
             valid_rounds=self.valid_rounds,
             failed_rounds=self.failed_rounds,

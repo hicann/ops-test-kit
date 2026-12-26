@@ -335,12 +335,12 @@ class PerTokenQuantTestSpec:
 
 主测（cross_check 对竞品）失败的用例可用 `--rerun=precision_status:N` 做统计复检：失败用例按轮数 N 展开多轮执行（各轮输入互异），逐轮收集各输出的 mare/mere/rmse 比值样本，组到齐后对每路（模式 × 输出 × 指标）做 Bootstrap 中位数 95% 置信区间判定。
 
-- **判定**：任一路 CI 下限 > 1.0（比值已按容差归一）→ FAIL（系统性劣化）；存在执行失败轮（崩溃/生成异常）→ FAIL（样本不全不销账）；否则 PASS。
+- **判定**：满足以下任一条件时终判为 FAIL：任一路 CI 下限 > 1.0；任一轮出现 NaN/Inf 不匹配或三方互异；存在执行失败轮（崩溃/生成异常）。特殊值不参与比值统计，仅凭有限值的比值不能通过复检。
 - **销账通道**：终判 PASS 时，主结果落一行 base 用例名的收敛行 `RECHECK_PASS`（区别于原生 PASS，审计可区分），退出码放行——逐轮的噪声 FAIL 被豁免；终判 FAIL 则收敛行 FAIL、计入失败。逐轮明细行恒直写主结果备查。
 - **终判明细**：写 `{输入用例文件名}_rc_summary.csv`（用例名/终判/原因/轮数/失败直方图/逐路 median 与 CI）。
 - **边界**：只对 cross_check 比值采样；非 cross_check 标准（close/mixed 等）无比值样本判 SKIP——不销账，逐轮原生状态入账。
 - **规范口径**：新精度 2.1 复检为 200 轮（各轮输入互异）：`--rerun=precision_status:200`。
-- **主测后导航**：主测出现 cross_check 精度 FAIL 时，摘要后自动打印 `[RECHECK-SUGGEST]` 提示块（候选用例按比值分级：贴阈疑似噪声/远超阈疑似系统性劣化；NaN/Inf 不匹配与三方不可用不提示），附可直接复制的 200 轮复检命令与终判产物位置。提示仅为导航，判定以复检终判为准；不改任何结构化输出（结果 csv 列与摘要表不变）。
+- **主测后导航**：主测出现 cross_check 精度 FAIL 时，摘要后自动打印 `[RECHECK-SUGGEST]` 提示块。候选用例按超阈倍数分类：接近阈值者可能为采样噪声，显著超阈者可能为系统性精度劣化；NaN/Inf 不匹配、三方互异及三方不可用的用例不进入候选。提示块附 200 轮复检命令与终判产物位置，仅用于导航，判定以复检终判为准，不改变任何结构化输出（结果 csv 列与摘要表不变）。
 
 ### 公式
 
@@ -362,7 +362,7 @@ rmse_ratio = rmse(a,g) / max(rmse(b,g), small_value)           # RMSE 比
 
 ### INF/NaN 值处理
 
-NPU 与 third_party 或 golden 任一方一致即通过（NaN/±Inf 同值亦算一致）；仅双方都不一致才 FAIL。第三方单方 NaN/Inf 不判失败。
+NPU 与 third_party 或 golden 任一方一致即通过：两个 NaN 视为一致，同号 Inf 视为一致。若 NPU 与两者均不一致，且 golden 与 third_party 一致，则判定为 NaN/Inf 不匹配（reason 以 `NaN/Inf mismatch:` 开头），表示 NPU 同时偏离 golden 与 third_party。若 golden、NPU、third_party 三者互不一致，结果仍为 FAIL，reason 以 `NaN/Inf ambiguous:` 开头，日志列出三方实际值，提示人工复核 golden 与 third_party 的有效性。若同一输出的不同 NaN/Inf 位置同时存在确定错误与三方互异，reason 说明两类情况位于不同位置；若同时存在有限值超差，reason 在有限值主因后追加 NaN/Inf 人工复核说明。
 
 ### 等级预设
 

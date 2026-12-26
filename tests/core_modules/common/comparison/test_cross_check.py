@@ -13,6 +13,8 @@ import numpy as np
 import pytest
 
 from ttk.core_modules.common.comparison.cross_check import CrossCheckComparison, safe_div
+from ttk.core_modules.common.comparison.recheck import RecheckCollector
+from ttk.core_modules.common.comparison.registry import FAIL_REASONS
 
 
 def _make(output, golden, third_party, params, output_dtype="float32"):
@@ -113,7 +115,7 @@ def test_nan_inf_mismatch():
     c = _make(out, g, third, _NAN_PARAMS)
     precision, log, is_pass, metrics = c.compare()
     assert not is_pass
-    assert metrics["reason"] == "NaN/Inf mismatch"
+    assert metrics["reason"].startswith(f"{FAIL_REASONS['nan_inf_mismatch']}: at some NaN/Inf positions")
 
 
 def test_nan_inf_pass_npu_matches_third():
@@ -205,7 +207,7 @@ def test_nan_inf_rule2_across_promoted_golden_dtype():
 
 
 def test_nan_inf_rule2_still_fails_beyond_rounding():
-    """折叠不等于放水：NPU 偏离 golden 超过窄档一格舍入时仍判 FAIL。"""
+    """折叠后 NPU 仍偏离 golden，且 third_party 为 NaN，三方互异需复核。"""
     # bf16 在 1016 附近的 1 ULP = 4（网格 …1012/1016/1020/1024…）；NPU 给 1032 已偏 4 格
     out = np.array([1032.0], dtype=np.float32)
     g = np.array([1016.26996], dtype=np.float32)
@@ -213,18 +215,19 @@ def test_nan_inf_rule2_still_fails_beyond_rounding():
     c = _make(out, g, third, _NAN_PARAMS, output_dtype="bfloat16")
     _, _, is_pass, metrics = c.compare()
     assert not is_pass
-    assert metrics["reason"] == "NaN/Inf mismatch"
+    assert metrics["reason"] == FAIL_REASONS["nan_inf_ambiguous"]
 
 
-def test_nan_inf_fail_golden_matches_third_finite():
-    """规则3（有限值）：golden 与 third_party 均为有限且相等，但 NPU 为 NaN → FAIL。"""
-    g = np.array([1.0], dtype=np.float32)
-    out = np.array([np.nan], dtype=np.float32)  # NPU 异常
-    third = np.array([1.0], dtype=np.float32)  # golden 与 third 一致
-    c = _make(out, g, third, _NAN_PARAMS)
+@pytest.mark.parametrize(("dtype", "golden", "benchmark"), [("float32", 1.0, 1.0), ("float16", 1.0001, 1.0002)])
+def test_nan_inf_fail_golden_matches_third_finite(dtype, golden, benchmark):
+    """两份有限参照按输出 dtype 折叠后一致，只有 NPU 为 NaN。"""
+    out = np.array([np.nan], dtype=np.float32)
+    g = np.array([golden], dtype=np.float32)
+    third = np.array([benchmark], dtype=np.float32)
+    c = _make(out, g, third, _NAN_PARAMS, output_dtype=dtype)
     _, _, is_pass, metrics = c.compare()
     assert not is_pass
-    assert metrics["reason"] == "NaN/Inf mismatch"
+    assert metrics["reason"].startswith(f"{FAIL_REASONS['nan_inf_mismatch']}: at some NaN/Inf positions")
 
 
 def test_nan_inf_fail_golden_third_disagree():
@@ -234,16 +237,22 @@ def test_nan_inf_fail_golden_third_disagree():
     out = np.array([1.0], dtype=np.float32)
     third = np.array([np.inf], dtype=np.float32)
     c = _make(out, g, third, _NAN_PARAMS)
-    _, _, is_pass, _ = c.compare()
+    _, log, is_pass, metrics = c.compare()
     assert not is_pass
+    assert metrics["reason"] == FAIL_REASONS["nan_inf_ambiguous"]
+    assert metrics["nan_inf_ambiguous"] is True
+    assert "[WARNING]" in log
 
     # golden=+Inf, NPU=1.0, third=-Inf → t≠b 且 t≠g → FAIL
     g = np.array([np.inf], dtype=np.float32)
     out = np.array([1.0], dtype=np.float32)
     third = np.array([-np.inf], dtype=np.float32)
     c = _make(out, g, third, _NAN_PARAMS)
-    _, _, is_pass, _ = c.compare()
+    _, log, is_pass, metrics = c.compare()
     assert not is_pass
+    assert metrics["reason"] == FAIL_REASONS["nan_inf_ambiguous"]
+    assert metrics["nan_inf_ambiguous"] is True
+    assert "[WARNING]" in log
 
 
 def test_rmse_no_overflow_in_float32():
@@ -285,17 +294,71 @@ def test_golden_inf_but_target_equals_third_party():
 
 
 def test_golden_inf_and_target_differs_from_third_party():
-    """golden 非有限（inf），t/b 均有限但 t≠b → FAIL。
-
-    golden 不可用且两方有分歧，不放行。
-    """
+    """golden 不可用且 NPU 与标杆有分歧，不能判定是 NPU 单方错误。"""
     g = np.array([1.0, np.inf], dtype=np.float32)
     out = np.array([1.0, 42.0], dtype=np.float32)
     third = np.array([1.0, 99.0], dtype=np.float32)  # t≠b
     c = _make(out, g, third, _NAN_PARAMS)
-    _, _, is_pass, metrics = c.compare()
+    _, log, is_pass, metrics = c.compare()
     assert not is_pass
-    assert metrics["reason"] == "NaN/Inf mismatch"
+    assert metrics["reason"] == FAIL_REASONS["nan_inf_ambiguous"]
+    assert "[WARNING]" in log
+    assert "golden(g)=inf NPU(t)=42.0 third_party(b)=99.0" in log
+
+
+@pytest.mark.parametrize(("error_idx", "first_review"), [(0, 1), (2, 0)])
+def test_special_warning_across_chunks(monkeypatch, error_idx, first_review):
+    """先遇到确定错误仍收集告警，先收满告警仍检查确定错误。"""
+    monkeypatch.setattr("ttk.core_modules.common.comparison.cross_check.CHUNK_SIZE", 1)
+    out = np.full(3, 42.0, dtype=np.float32)
+    g = np.full(3, np.inf, dtype=np.float32)
+    third = np.full(3, 99.0, dtype=np.float32)
+    third[error_idx] = np.inf
+    c = _make(out, g, third, _NAN_PARAMS)
+    c.MAX_DIFF_OUTPUT = 1
+    _, log, passed, metrics = c.compare()
+    assert not passed
+    assert metrics["reason"].startswith(f"{FAIL_REASONS['nan_inf_mismatch']}:")
+    assert "at other NaN/Inf positions" in metrics["reason"]
+    assert "[WARNING]" in log
+    assert f"Index: {first_review:06d}" in log
+    assert log.count("third_party(b)=99.0") == 1
+
+
+def test_zero_diff_quota_still_marks_review_after_mismatch(monkeypatch):
+    """MAX_DIFF_OUTPUT=0 时，确定错误之后的复核位仍需置 nan_inf_ambiguous。"""
+    monkeypatch.setattr("ttk.core_modules.common.comparison.cross_check.CHUNK_SIZE", 1)
+    out = np.full(2, 42.0, dtype=np.float32)
+    g = np.full(2, np.inf, dtype=np.float32)
+    third = np.full(2, 99.0, dtype=np.float32)
+    third[0] = np.inf  # 第 0 位：golden 与 third_party 一致、NPU 不同 → 确定错误
+    c = _make(out, g, third, _NAN_PARAMS)
+    c.MAX_DIFF_OUTPUT = 0
+    _, _, passed, metrics = c.compare()
+    assert not passed
+    assert metrics["nan_inf_ambiguous"] is True
+    assert metrics["reason"].startswith(f"{FAIL_REASONS['nan_inf_mismatch']}:")
+    assert "at other NaN/Inf positions" in metrics["reason"]
+
+
+@pytest.mark.parametrize(
+    ("finite_golden", "reason"),
+    [([1.0], "ratio exceeded"), ([0.0, 0.0, 0.0], "small value ErrorCount ratio exceeded")],
+)
+def test_finite_failure_takes_priority_over_review(finite_golden, reason):
+    g = np.array([*finite_golden, np.inf], dtype=np.float32)
+    out = np.full_like(g, 10.0)
+    third = np.array([*finite_golden, 99.0], dtype=np.float32)
+    _, log, passed, metrics = _make(out, g, third, _NAN_PARAMS).compare()
+    assert not passed
+    assert metrics["reason"].startswith(reason)
+    assert "[WARNING]" in log
+
+    collector = RecheckCollector()
+    collector.add_run({0: metrics})
+    verdict = collector.finish(0, "mixed")
+    assert verdict.status == "FAIL"
+    assert FAIL_REASONS["nan_inf_ambiguous"] in verdict.reason
 
 
 def test_xpu_golden_mode_degenerate_two_party():

@@ -392,6 +392,9 @@ def get_comparison(token: str) -> type:
 # 失败 reason 模板（PASS 无 reason）；带 {占位符} 的由各比对类 .format() 填实值
 FAIL_REASONS = {
     "nan_inf_mismatch": "NaN/Inf mismatch",
+    "nan_inf_ambiguous": (
+        "NaN/Inf ambiguous: at NaN/Inf positions, golden/NPU/third_party all differ and require manual review"
+    ),
     "threshold_exceeded": "threshold exceeded: {metrics}",
     "bitwise_mismatch": "bitwise mismatch",
     "cross_dtype_uncomparable": "cross-dtype not comparable",

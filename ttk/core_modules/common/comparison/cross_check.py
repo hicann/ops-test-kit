@@ -23,6 +23,11 @@ from ....utilities.dtypes import is_float_dtype, resolve_numpy_dtypes
 from .registry import CHUNK_SIZE, FAIL_REASONS, ComparisonBase, EachCompareResult, _TopK, register_comparison
 from .ulp import scan_ulp_triplet
 
+_NAN_INF_MISMATCH_DETAIL = (
+    "at some NaN/Inf positions, NPU differs from both golden and third_party while golden and third_party agree"
+)
+_NAN_INF_REVIEW_DETAIL = "golden/NPU/third_party all differ and require manual review"
+
 
 def fold_to_output_dtype(a, output_dtype):
     """把参照值按**声明的输出 dtype** 往返一次，取其在该 dtype 下可表示的值。
@@ -83,7 +88,9 @@ class _ScanState:
     """分块扫描累计量（special/large/small 三路径）。"""
 
     __slots__ = (
-        "special_ok",
+        "has_special_error",
+        "has_special_review",
+        "special_review_indices",
         "n_large",
         "rn_sum",
         "rp_sum",
@@ -99,7 +106,9 @@ class _ScanState:
     )
 
     def __init__(self, k: int):
-        self.special_ok = True
+        self.has_special_error = False
+        self.has_special_review = False
+        self.special_review_indices = []
         self.n_large = 0
         self.rn_sum = 0.0
         self.rp_sum = 0.0
@@ -179,28 +188,37 @@ class CrossCheckComparison(ComparisonBase):
         # 份数据），据此宽表对无 CPU 参与的两列渲染 N/A（检视意见 P2）。
         ulp_payload = scan_ulp_triplet(t, g, b, self.output_dtype, golden_is_third_party=np.shares_memory(g, b))
 
-        passed = large_result.ratio_ok and state.special_ok and small_result.ok
-        diff_idx = large_result.diff_idx + small_result.diff_idx
-
-        reason = self._build_reason(passed, state.special_ok, small_result, large_result)
+        reason = self._build_reason(state, small_result, large_result)
+        passed = reason is None
         metrics = self._build_metrics(limits, sv, large_result, small_result, passed, reason)
         metrics["ulp"] = ulp_payload
+        if state.has_special_review:
+            # 有限值超差可能是主因，复检仍需知道存在三方互异的特殊位。
+            metrics["nan_inf_ambiguous"] = True
 
-        _diff_arr = np.array(diff_idx, dtype=int) if diff_idx else None
+        diff_idx = large_result.diff_idx + small_result.diff_idx
         return EachCompareResult(
             "PASS" if passed else "FAIL",
             is_pass=passed,
-            diff_index=_diff_arr if not passed else None,
+            diff_index=np.array(diff_idx, dtype=int) if not passed and diff_idx else None,
+            log=self._review_log(state.special_review_indices),
             standard=self.STANDARD_NAME,
             metrics=metrics,
         )
 
     def _scan_chunk(self, tc, gc, bc, s, sv, state: _ScanState):
         """单块三路径扫描：special 交叉校验 / large 比值累计 / small 误差计数。"""
-        special = np.isnan(tc) | np.isinf(tc) | np.isnan(gc) | np.isinf(gc) | np.isnan(bc) | np.isinf(bc)
-        finite = ~special
-        if state.special_ok and special.any() and self._special_fail(tc, gc, bc, special, self.output_dtype).any():
-            state.special_ok = False
+        finite = np.isfinite(tc) & np.isfinite(gc) & np.isfinite(bc)
+        # 确定错误已出现且复核示例已收满，才可跳过后续特殊位；
+        # 尚未发现复核位时继续扫描，避免 MAX_DIFF_OUTPUT=0 漏标三方互异。
+        remaining = self.MAX_DIFF_OUTPUT - len(state.special_review_indices)
+        if not finite.all() and (not state.has_special_error or not state.has_special_review or remaining > 0):
+            error_mask, review_mask = self._classify_special_positions(tc, gc, bc, ~finite, self.output_dtype)
+            state.has_special_error = state.has_special_error or bool(error_mask.any())
+            if review_mask.any():
+                state.has_special_review = True
+                if remaining:
+                    state.special_review_indices.extend((np.flatnonzero(review_mask)[:remaining] + s).tolist())
         large = finite & (np.abs(gc) >= sv["small_value"])
         small = finite & (np.abs(gc) < sv["small_value"])
 
@@ -233,34 +251,24 @@ class CrossCheckComparison(ComparisonBase):
                 state.top_small.add(d[mis], (np.flatnonzero(small) + s)[mis])
 
     @staticmethod
-    def _special_fail(t, g, b, special, output_dtype=None) -> np.ndarray:
-        """Path A: 特殊位（NaN/Inf）三方交叉校验——失败位掩码。
+    def _classify_special_positions(t, g, b, special_mask, output_dtype=None):
+        """分类 NaN/Inf 位置，返回（确定错误掩码，人工复核掩码）。
 
-        规则（满足任一即通过）：
-          1. NPU 与 third_party 一致（同为 nan/+inf/-inf，或同为有限且数值相等）→ 通过
-          2. NPU 与 golden 一致（同为 nan/+inf/-inf，或同为有限且数值相等）→ 通过
-          以上都不满足（NPU 与 golden、third_party 双方均不一致）→ 不通过
-
-        规则2 不要求 golden 非有限：golden 有限时真值明确，NPU 与其一致即无偏差，
-        third_party 单方面的 NaN/Inf 属竞品缺陷（如 fp16 中间量溢出后 0*inf），
-        不应归因为 NPU 的测试失败——失败语义与 Path B 的比值哲学对齐：
-        只有 NPU 偏离 golden 且竞品能对上 golden 才判 NPU 失败。
+        NPU 对上任意一方即通过；否则两份参照一致为确定错误，互异则需复核。
         """
-        t_nan, g_nan, b_nan = np.isnan(t), np.isnan(g), np.isnan(b)
-        t_pinf, g_pinf, b_pinf = np.isposinf(t), np.isposinf(g), np.isposinf(b)
-        t_ninf, g_ninf, b_ninf = np.isneginf(t), np.isneginf(g), np.isneginf(b)
-        t_fin, g_fin, b_fin = np.isfinite(t), np.isfinite(g), np.isfinite(b)
-
-        # 规则1：NPU 与 third_party 一致（同为 nan/+inf/-inf，或同为有限且数值相等）
-        tb_match = (t_nan & b_nan) | (t_pinf & b_pinf) | (t_ninf & b_ninf) | (t_fin & b_fin & (t == b))
-        # 规则2：NPU 与 golden 一致（同为 nan/+inf/-inf，或同为有限且数值相等）
-        # 「数值相等」按**声明的输出 dtype** 比：Promote 把 golden 的输出 dtype 一并抬了档且
-        # 此后无人降回，直接比则该项恒不成立（详见 fold_to_output_dtype）。折叠只参与本项，
-        # 不参与上面的 nan/inf 分类、也不改 golden 本身。
         gq = fold_to_output_dtype(g, output_dtype)
-        tg_match = (t_nan & g_nan) | (t_pinf & g_pinf) | (t_ninf & g_ninf) | (t_fin & g_fin & (t == gq))
 
-        return special & ~(tb_match | tg_match)
+        def matches_golden(x, xq):
+            # 仅有限值按输出 dtype 比较，避免折叠溢出的值误匹配原始 Inf。
+            finite = np.isfinite(x) & np.isfinite(g)
+            return (np.isnan(x) & np.isnan(g)) | np.where(finite, xq == gq, x == g)
+
+        tb_match = (t == b) | (np.isnan(t) & np.isnan(b))
+        fail = special_mask & ~(tb_match | matches_golden(t, t))
+        if not fail.any():
+            return fail, fail
+        bg_match = matches_golden(b, fold_to_output_dtype(b, output_dtype))
+        return fail & bg_match, fail & ~bg_match
 
     @staticmethod
     def _assemble_large(state: _ScanState, sv, limits) -> "_LargeResult":
@@ -307,14 +315,22 @@ class CrossCheckComparison(ComparisonBase):
         )
 
     @staticmethod
-    def _build_reason(passed, special_ok, small_result, large_result):
-        if passed:
-            return None
-        if not special_ok:
-            return FAIL_REASONS["nan_inf_mismatch"]
-        if not small_result.ok:
-            return FAIL_REASONS["small_value_exceeded"].format(ratio=f"{small_result.ratio:.2f}>2.0")
-        return FAIL_REASONS["ratio_exceeded"].format(exceeded=", ".join(large_result.exceeded))
+    def _build_reason(state, small_result, large_result):
+        reason = None
+        if state.has_special_error:
+            reason = f"{FAIL_REASONS['nan_inf_mismatch']}: {_NAN_INF_MISMATCH_DETAIL}"
+        elif not small_result.ok:
+            reason = FAIL_REASONS["small_value_exceeded"].format(ratio=f"{small_result.ratio:.2f}>2.0")
+        elif not large_result.ratio_ok:
+            reason = FAIL_REASONS["ratio_exceeded"].format(exceeded=", ".join(large_result.exceeded))
+
+        if state.has_special_review:
+            review_reason = FAIL_REASONS["nan_inf_ambiguous"]
+            if reason:
+                position_word = "other" if state.has_special_error else "separate"
+                return f"{reason}; at {position_word} NaN/Inf positions, {_NAN_INF_REVIEW_DETAIL}"
+            return review_reason
+        return reason
 
     def _build_metrics(self, limits, sv, large_result, small_result, passed, reason):
         metrics = {
@@ -340,6 +356,18 @@ class CrossCheckComparison(ComparisonBase):
         if reason:
             metrics["reason"] = reason
         return metrics
+
+    def _review_log(self, indices):
+        if not indices:
+            return ""
+        t, g, b = self.output, self.golden, self.third_party
+        log = (
+            f"Output {self.output_idx} [WARNING] Compare Difference length {len(indices)}: "
+            f"{FAIL_REASONS['nan_inf_ambiguous']}\n"
+        )
+        for i in indices:
+            log += f"  Index: {i:06d} Diff: golden(g)={float(g[i])} NPU(t)={float(t[i])} third_party(b)={float(b[i])}\n"
+        return log
 
     def _log_diff_output(self, diff_index, diff_order=None):
         """Three-party diff (NPU/golden/third_party + |t-g| + |b-g|), worst-first.

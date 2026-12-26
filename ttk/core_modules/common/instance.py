@@ -48,7 +48,7 @@ from ttk.switches import get_global_storage
 
 from ...utilities import VERSION, cpu_count, render_table
 from .comparison import compare_batch_consistency
-from .comparison.recheck import RecheckCollector
+from .comparison.recheck import RATIO_KEYS, RecheckCollector, iter_output_metrics, nan_inf_reasons
 from .comparison.registry import FAIL_REASONS
 from .comparison.ulp import COMPARE_DETAIL_HEADER, iter_detail_rows, pop_ulp_payloads
 from .device import DSMI_HEALTH_STATE, DSMIInterface
@@ -1868,17 +1868,15 @@ def _cross_check_max_excess(metrics):
 
     阈值无关的分级会误判：cross_check 各级阈值 mare 5.0/2.0(L1/L2)，比值 6 在
     L1 刚贴阈 FAIL、在 L2 已是远超——按"超阈几倍"分级才对齐"贴阈"语义。
-    返回：None=无 cross_check 比值（不入候选）；-1.0=否决项（NaN/Inf 不匹配或
+    返回：None=无 cross_check 比值（不入候选）；-1.0=否决项（NaN/Inf 不匹配、三方互异或
     三方不可用，非噪声形态）；否则为最大超阈倍数（缺 config 时按阈值 1.0 即
     原生比值）。提示性能力，结构异常返回 None。"""
-    from .comparison.recheck import RATIO_KEYS, iter_output_metrics
-
     try:
         max_excess = None
         for _mode, _out_idx, metric in iter_output_metrics(metrics):
             if metric.get("standard") != "cross_check":
                 continue
-            if metric.get("reason") in (FAIL_REASONS["nan_inf_mismatch"], "third_party unavailable"):
+            if nan_inf_reasons(metric) or metric.get("reason") == FAIL_REASONS["third_party_unavailable"]:
                 return -1.0
             result = metric.get("result") or {}
             config = metric.get("config") or {}
